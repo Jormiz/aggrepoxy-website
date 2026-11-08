@@ -143,13 +143,20 @@ async function pushAlert(env, { fullName, phone, details }) {
     html: '1',
     url: call,
     url_title: `Call ${pretty} in Quo`,
-    priority: '1',
+    // Overnight (9pm to 7am Pacific): silent. Daytime: high priority.
+    priority: isQuietHours(env) ? '-1' : '1',
   });
   try {
     const r = await fetch('https://api.pushover.net/1/messages.json', { method: 'POST', body: form });
     if (!r.ok) { console.log('lead: pushover failed', r.status, await r.text()); return 'error ' + r.status; }
     return 'sent';
   } catch (e) { console.log('lead: pushover threw', String(e)); return 'error'; }
+}
+
+function isQuietHours(env) {
+  const start = Number(env.QUIET_START ?? 21), end = Number(env.QUIET_END ?? 7);
+  const h = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour: 'numeric', hourCycle: 'h23' }).format(new Date()));
+  return start > end ? (h >= start || h < end) : (h >= start && h < end);
 }
 
 function esc(s) {

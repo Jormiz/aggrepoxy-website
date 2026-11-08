@@ -21,8 +21,15 @@
    Cloudflare (Workers & Pages > aggrepoxy site > Settings >
    Variables and Secrets), Production AND Preview:
      TT_WEBHOOK_KEY (Secret) any long random password you make up
-     TT_TEXT        (Text)   optional custom message. {first} and
-                             {project} get filled in.
+     TT_TEXT        (Text)   optional custom daytime message. {first}
+                             and {project} get filled in.
+     TT_TEXT_NIGHT  (Text)   optional custom overnight message.
+     TT_DELAY_SEC   (Text)   optional, seconds before the text goes
+                             out (default 90). Keeps it from reading
+                             as an instant robot reply.
+     QUIET_START / QUIET_END (Text) optional, hours 0-23 Pacific
+                             (default 21 and 7). Inside that window
+                             Pushover alerts land silently.
    Reuses from the website lead function:
      QUO_API_KEY, QUO_FROM, TEXT_ENABLED, PUSHOVER_TOKEN, PUSHOVER_USER
 
@@ -35,13 +42,20 @@
 
 const QUO = 'https://api.quo.com/v1';
 
+// Short acknowledgment. Jordan follows up himself with a custom reply.
 const DEFAULT_TEXT =
-  "Hi {first}, it's Jordan, owner of Aggrepoxy Floor Coatings. Just got your Thumbtack request for {project}! " +
-  "I'd love to come measure and give you an exact price, free, about 20 min. " +
-  'Do weekdays or Saturday work better? Reply STOP to opt out';
+  "Hi {first}, Jordan here with Aggrepoxy Floor Coatings. Thanks for reaching out, got your request. " +
+  "Taking a look now and I'll get back to you shortly.";
+const DEFAULT_TEXT_NIGHT =
+  "Hi {first}, Jordan here with Aggrepoxy Floor Coatings. Thanks for reaching out, got your request. " +
+  "I'll take a look and get back to you first thing in the morning.";
 
 // Don't text the same number twice within this window (Thumbtack can resend events).
 const RETEXT_AFTER_DAYS = 7;
+
+// Cloudflare only lets background work run ~30s after a response, so the
+// delay is done in short hops: each hop waits a bit, then calls this URL again.
+const HOP_SEC = 20;
 
 export async function onRequestPost(context) {
   const { request, env } = context;
@@ -51,8 +65,14 @@ export async function onRequestPost(context) {
   let body;
   try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'bad json' }, 400); }
 
+  // Internal hop for the delayed text.
+  if (body && body._delayedText) {
+    context.waitUntil(delayedText(body._delayedText, request, env).catch(e => console.log('tt: delay threw', String(e))));
+    return json({ ok: true, hop: true });
+  }
+
   // Answer Thumbtack immediately; finish the work after.
-  context.waitUntil(handle(body, env).catch(e => console.log('tt: handler threw', String(e))));
+  context.waitUntil(handle(body, env, request).catch(e => console.log('tt: handler threw', String(e))));
   return json({ ok: true });
 }
 
@@ -61,7 +81,7 @@ export async function onRequestGet() {
   return json({ ok: true, endpoint: 'thumbtack webhook' });
 }
 
-async function handle(body, env) {
+async function handle(body, env, request) {
   const event = body.event || {};
   const data = body.data || body;
   const type = String(event.eventType || body.eventType || '');
@@ -69,13 +89,13 @@ async function handle(body, env) {
   console.log('tt: event', type, JSON.stringify(body).slice(0, 2000));
 
   if (/message/i.test(type) || (data.messageID && data.text !== undefined)) return handleMessage(data, env);
-  if (/negotiation/i.test(type) || data.negotiationID) return handleLead(data, env);
+  if (/negotiation/i.test(type) || data.negotiationID) return handleLead(data, env, request);
   console.log('tt: ignored event type', type);
 }
 
 /* ---------------- New lead ---------------- */
 
-async function handleLead(d, env) {
+async function handleLead(d, env, request) {
   const out = { contact: 'skipped', text: 'skipped' };
   const c = d.customer || {};
   const req = d.request || {};
@@ -102,7 +122,8 @@ async function handleLead(d, env) {
       `<b>${esc(project)}</b>${place ? ' · ' + esc(place) : ''}`,
       description ? esc(description) : '',
       ...answers.map(esc),
-      phone ? '' : '<i>No phone in lead. Reply in the Thumbtack app.</i>',
+      phone ? '' : '<i>No phone in lead.</i>',
+      '<a href="https://www.thumbtack.com/pro/inbox">Reply in Thumbtack</a> (so it counts as a response)',
     ],
   });
 
@@ -141,7 +162,7 @@ async function handleLead(d, env) {
     } catch (e) { out.contact = 'error'; console.log('tt: contact create threw', String(e)); }
   }
 
-  // 2. Instant text.
+  // 2. Acknowledgment text, sent after a short delay so it reads human.
   const recentlyTexted = existing && existing.createdAt &&
     (Date.now() - Date.parse(existing.createdAt)) < RETEXT_AFTER_DAYS * 86400000;
   if (String(env.TEXT_ENABLED || 'on').toLowerCase() === 'off') {
@@ -151,20 +172,60 @@ async function handleLead(d, env) {
   } else if (!env.QUO_FROM) {
     out.text = 'no QUO_FROM';
   } else {
-    const content = (env.TT_TEXT || DEFAULT_TEXT)
+    const night = isQuietHours(env);
+    const content = ((night ? env.TT_TEXT_NIGHT : env.TT_TEXT) || (night ? DEFAULT_TEXT_NIGHT : DEFAULT_TEXT))
       .replace(/\{first\}/g, first)
       .replace(/\{project\}/g, project.toLowerCase());
-    try {
-      const r = await fetch(`${QUO}/messages`, {
-        method: 'POST', headers,
-        body: JSON.stringify({ content, from: env.QUO_FROM, to: [phone] }),
-      });
-      out.text = r.ok ? 'sent' : 'error ' + r.status;
-      if (!r.ok) console.log('tt: text failed', r.status, await r.text());
-    } catch (e) { out.text = 'error'; console.log('tt: text threw', String(e)); }
+    const delay = Math.max(0, Math.min(600, Number(env.TT_DELAY_SEC ?? 90) || 0));
+    out.text = 'scheduled ' + delay + 's';
+    console.log('tt: lead', d.negotiationID, externalId, out.contact, out.text, 'push', out.push);
+    return delayedText({ phone, content, sendAt: Date.now() + delay * 1000 }, request, env);
   }
 
   console.log('tt: lead', d.negotiationID, externalId, out.contact, out.text, 'push', out.push);
+}
+
+// Waits up to HOP_SEC, then either sends the text or hands off to the next hop.
+async function delayedText(job, request, env) {
+  const left = job.sendAt - Date.now();
+  if (left > 1000) {
+    await sleep(Math.min(left, HOP_SEC * 1000));
+    if (job.sendAt - Date.now() > 1000) {
+      const base = env.SELF_URL || new URL(request.url).origin;
+      try {
+        const r = await fetch(base + '/api/thumbtack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Webhook-Key': env.TT_WEBHOOK_KEY },
+          body: JSON.stringify({ _delayedText: job }),
+        });
+        if (r.ok) return;
+        console.log('tt: hop failed', r.status, 'sending now');
+      } catch (e) { console.log('tt: hop threw', String(e), 'sending now'); }
+      // Hop failed: send now rather than drop the text.
+    }
+  }
+  return sendText(job, env);
+}
+
+async function sendText({ phone, content }, env) {
+  try {
+    const r = await fetch(`${QUO}/messages`, {
+      method: 'POST',
+      headers: { Authorization: env.QUO_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, from: env.QUO_FROM, to: [phone] }),
+    });
+    if (!r.ok) console.log('tt: text failed', r.status, await r.text());
+    else console.log('tt: text sent', phone.slice(-4));
+  } catch (e) { console.log('tt: text threw', String(e)); }
+}
+
+const sleep = ms => new Promise(res => setTimeout(res, ms));
+
+// 9pm to 7am Pacific by default.
+function isQuietHours(env) {
+  const start = Number(env.QUIET_START ?? 21), end = Number(env.QUIET_END ?? 7);
+  const h = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour: 'numeric', hourCycle: 'h23' }).format(new Date()));
+  return start > end ? (h >= start || h < end) : (h >= start && h < end);
 }
 
 /* ---------------- New message in Thumbtack inbox ---------------- */
@@ -212,7 +273,8 @@ async function pushAlert(env, { title, name, phone, lines, url, urlTitle }) {
     title,
     message,
     html: '1',
-    priority: '1',
+    // Overnight: silent (no sound/vibration). Daytime: high priority.
+    priority: isQuietHours(env) ? '-1' : '1',
   });
   if (call) { form.set('url', call); form.set('url_title', callTitle || 'Open'); }
   try {
